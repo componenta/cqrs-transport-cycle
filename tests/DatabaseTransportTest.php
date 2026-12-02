@@ -6,11 +6,13 @@ use Componenta\CQRS\Command\Transport\DatabaseTransport;
 use Componenta\CQRS\Command\Transport\Envelope;
 use Componenta\CQRS\Command\Transport\TransportException;
 use Cycle\Database\Config\DatabaseConfig;
+use Cycle\Database\Config\SQLite\FileConnectionConfig;
 use Cycle\Database\Config\SQLiteDriverConfig;
 use Cycle\Database\Database;
 use Cycle\Database\DatabaseInterface;
 use Cycle\Database\DatabaseManager;
 use Cycle\Database\Driver\SQLite\SQLiteDriver;
+use Cycle\Database\Exception\StatementException\ConstrainException;
 use Cycle\Database\StatementInterface;
 
 final class TransportFixedClockSQLiteDriver extends SQLiteDriver
@@ -107,6 +109,39 @@ function requireDatabaseEnvelope(?Envelope $envelope): Envelope
 
     return $envelope;
 }
+
+it('lets separate SQLite connections alternate sends and acknowledgements with query caching', function (): void {
+    $file = tempnam(sys_get_temp_dir(), 'cycle_transport_');
+    if ($file === false) {
+        throw new RuntimeException('Unable to allocate the queue database.');
+    }
+
+    $connection = static fn (): Database => new Database('default', '', SQLiteDriver::create(new SQLiteDriverConfig(
+        connection: new FileConnectionConfig(database: $file, options: [PDO::ATTR_TIMEOUT => 2]),
+        queryCache: true,
+    )));
+    $publisherDatabase = $connection();
+    $consumerDatabase = $connection();
+    try {
+        createTransportSchema($publisherDatabase);
+        $publisher = new DatabaseTransport($publisherDatabase, 'reports');
+        $consumer = new DatabaseTransport($consumerDatabase, 'reports');
+
+        foreach (['first', 'second'] as $operation) {
+            $publisher->send(databaseEnvelope($operation));
+            $delivery = requireDatabaseEnvelope($consumer->get());
+            expect($delivery->operationId)->toBe($operation);
+            $consumer->ack($delivery);
+            $consumer->ack($delivery);
+        }
+
+        expect($consumer->get())->toBeNull();
+    } finally {
+        $publisherDatabase->getDriver()->disconnect();
+        $consumerDatabase->getDriver()->disconnect();
+        unlink($file);
+    }
+});
 
 it('deduplicates sends and retains a completed operation tombstone', function (): void {
     $database = transportDatabase();
@@ -332,6 +367,46 @@ SQL);
         ->and($database->select('context_payload')->from('command_transport_failed')->run()->fetchColumn())
         ->toBe('{"tenant":"original"}')
         ->and($transport->get())->toBeNull();
+});
+
+it('restores the queue after a deferred SQLite constraint fails at rejection commit', function (): void {
+    $database = transportDatabase();
+    $database->execute('PRAGMA foreign_keys = ON');
+    $database->execute('CREATE TABLE admitted_failures (operation_id TEXT PRIMARY KEY)');
+    $database->execute(<<<'SQL'
+CREATE TABLE failure_references (
+    operation_id TEXT NOT NULL REFERENCES admitted_failures(operation_id) DEFERRABLE INITIALLY DEFERRED
+)
+SQL);
+    $database->execute(<<<'SQL'
+CREATE TRIGGER require_admitted_failure AFTER INSERT ON command_transport_failed
+BEGIN
+    INSERT INTO failure_references (operation_id) VALUES (NEW.operation_id);
+END
+SQL);
+
+    $transport = new DatabaseTransport($database, 'reports');
+    $transport->send(databaseEnvelope('deferred-failure'));
+    $delivery = requireDatabaseEnvelope($transport->get());
+
+    expect(fn () => $transport->reject($delivery))->toThrow(ConstrainException::class)
+        ->and($database->getDriver()->getTransactionLevel())->toBe(0);
+
+    $failedCount = static function () use ($database): int {
+        $statement = $database->query('SELECT COUNT(*) FROM command_transport_failed');
+        try {
+            return (int) $statement->fetchColumn();
+        } finally {
+            $statement->close();
+        }
+    };
+    expect($failedCount())->toBe(0);
+
+    $database->insert('admitted_failures')->values(['operation_id' => 'deferred-failure'])->run();
+    $transport->reject($delivery);
+    expect($failedCount())->toBe(1)
+        ->and($transport->get())->toBeNull()
+        ->and($database->getDriver()->getTransactionLevel())->toBe(0);
 });
 
 it('isolates identical operation identifiers and receipt handles across queues', function (): void {

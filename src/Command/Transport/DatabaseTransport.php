@@ -4,7 +4,11 @@ declare(strict_types=1);
 
 namespace Componenta\CQRS\Command\Transport;
 
+use Cycle\Database\Database;
 use Cycle\Database\DatabaseInterface;
+use Cycle\Database\Driver\SQLite\SQLiteDriver;
+use Cycle\Database\Exception\StatementException;
+use Cycle\Database\Exception\StatementException\ConstrainException;
 use Cycle\Database\Query\BuilderInterface;
 use Cycle\Database\Query\OnConflict;
 use Cycle\Database\Query\SelectQuery;
@@ -123,13 +127,17 @@ final readonly class DatabaseTransport implements TransportInterface
             OnConflict::target(['queue', 'operation_id'])->doNothing(),
         )->run();
 
-        $row = $this->writeQueryBuilder()->selectQuery($this->database->getPrefix(), [], ['id', 'command_class', 'payload', 'context_payload'])
+        $statement = $this->writeQueryBuilder()->selectQuery($this->database->getPrefix(), [], ['id', 'command_class', 'payload', 'context_payload'])
             ->from(self::TABLE)
             ->where('queue', $this->name)
             ->where('operation_id', $envelope->operationId)
             ->limit(1)
-            ->run()
-            ->fetch();
+            ->run();
+        try {
+            $row = $statement->fetch();
+        } finally {
+            $statement->close();
+        }
 
         if (!is_array($row)) {
             throw new TransportException('Transport operation was not persisted.');
@@ -178,7 +186,7 @@ final readonly class DatabaseTransport implements TransportInterface
         ));
         $nowFormatted = self::format($now);
 
-        $row = $this->writeQueryBuilder()->selectQuery($this->database->getPrefix(), [], [
+        $statement = $this->writeQueryBuilder()->selectQuery($this->database->getPrefix(), [], [
             'id',
             'operation_id',
             'command_class',
@@ -198,8 +206,12 @@ final readonly class DatabaseTransport implements TransportInterface
             })
             ->orderBy('available_at', 'ASC')
             ->limit(1)
-            ->run()
-            ->fetch();
+            ->run();
+        try {
+            $row = $statement->fetch();
+        } finally {
+            $statement->close();
+        }
 
         if (!is_array($row)) {
             return null;
@@ -277,6 +289,7 @@ final readonly class DatabaseTransport implements TransportInterface
             throw new TransportException('Failed to begin the transport rejection transaction.');
         }
 
+        $committing = false;
         try {
             $updated = $this->database->update(self::TABLE)
                 ->where('id', $id)
@@ -296,6 +309,7 @@ final readonly class DatabaseTransport implements TransportInterface
 
             if ($updated === 0) {
                 if ($this->hasDisposition($id, $envelope, 'failed_at')) {
+                    $committing = true;
                     if (!$this->database->commit()) {
                         throw new TransportException(
                             'Failed to commit the idempotent transport rejection transaction.',
@@ -319,12 +333,13 @@ final readonly class DatabaseTransport implements TransportInterface
                 OnConflict::target(['queue', 'operation_id'])->doNothing(),
             )->run();
 
+            $committing = true;
             if (!$this->database->commit()) {
                 throw new TransportException('Failed to commit the transport rejection transaction.');
             }
         } catch (Throwable $exception) {
             try {
-                if (!$this->database->rollback()) {
+                if (!$this->rollbackRejection($committing, $exception)) {
                     throw new TransportException(
                         'Transport rejection rollback returned false.',
                     );
@@ -338,6 +353,25 @@ final readonly class DatabaseTransport implements TransportInterface
 
             throw $exception;
         }
+    }
+
+    private function rollbackRejection(bool $committing, Throwable $failure): bool
+    {
+        if ($failure instanceof StatementException && $this->database instanceof Database) {
+            $driver = $this->database->getDriver(DatabaseInterface::WRITE);
+            if ($driver instanceof SQLiteDriver) {
+                // A failed PDO step can leave a cached SQLite statement unusable for the next execution.
+                $driver->clearCache();
+                if ($committing && $failure instanceof ConstrainException && $driver->getTransactionLevel() === 0) {
+                    // Cycle has lowered its transaction level, but SQLite has kept the transaction open.
+                    $driver->execute('ROLLBACK');
+
+                    return true;
+                }
+            }
+        }
+
+        return $this->database->rollback();
     }
 
     private function claim(
@@ -368,7 +402,7 @@ final readonly class DatabaseTransport implements TransportInterface
 
     private function hasDisposition(string $id, Envelope $envelope, string $column): bool
     {
-        $row = $this->writeQueryBuilder()->selectQuery($this->database->getPrefix(), [], [$column])
+        $statement = $this->writeQueryBuilder()->selectQuery($this->database->getPrefix(), [], [$column])
             ->from(self::TABLE)
             ->where('id', $id)
             ->where('queue', $this->name)
@@ -377,8 +411,12 @@ final readonly class DatabaseTransport implements TransportInterface
             ->where('payload', $envelope->payload)
             ->where('context_payload', $envelope->contextPayload)
             ->limit(1)
-            ->run()
-            ->fetch();
+            ->run();
+        try {
+            $row = $statement->fetch();
+        } finally {
+            $statement->close();
+        }
 
         return is_array($row) && is_string($row[$column] ?? null);
     }
