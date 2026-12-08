@@ -16,20 +16,9 @@ jobs:
       fail-fast: false
       matrix:
         php: ['8.4', '8.5']
+        transport: ['5.0.0', '5.1.0']
     steps:
       - uses: actions/checkout@v7
-      - name: Checkout released CQRS v4 source
-        uses: actions/checkout@v7
-        with:
-          repository: componenta/cqrs
-          ref: v4.0.0
-          path: .ci/cqrs
-      - name: Checkout released transport v5 source
-        uses: actions/checkout@v7
-        with:
-          repository: componenta/cqrs-transport
-          ref: v5.0.0
-          path: .ci/cqrs-transport
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
@@ -38,19 +27,14 @@ jobs:
       - name: Configure Composer authentication
         run: composer config --global github-oauth.github.com "${{ github.token }}"
       - run: composer validate --strict
-      - name: Select current CQRS and transport sources
-        shell: bash
-        run: |
-          composer config --json repositories.componenta-cqrs '{"type":"path","url":".ci/cqrs","options":{"versions":{"componenta/cqrs":"4.0.0"}}}'
-          composer config --json repositories.componenta-cqrs-transport '{"type":"path","url":".ci/cqrs-transport","options":{"versions":{"componenta/cqrs-transport":"5.0.0"}}}'
-      - name: Install dependencies
+      - name: Install released dependencies
         shell: bash
         env:
           COMPOSER_MAX_PARALLEL_HTTP: 2
         run: |
           set -euo pipefail
           for attempt in 1 2 3; do
-            if composer update --with-all-dependencies --no-interaction --prefer-dist --no-progress; then
+            if composer update --with "componenta/cqrs-transport:${{ matrix.transport }}" --with-all-dependencies --no-interaction --prefer-dist --no-progress; then
               exit 0
             fi
 
@@ -60,6 +44,7 @@ jobs:
 
             sleep $((attempt * 20))
           done
+      - run: composer show componenta/cqrs-transport
       - run: composer test
       - run: composer analyse
 
@@ -71,18 +56,6 @@ jobs:
         php: ['8.4', '8.5']
     steps:
       - uses: actions/checkout@v7
-      - name: Checkout released CQRS v4 source
-        uses: actions/checkout@v7
-        with:
-          repository: componenta/cqrs
-          ref: v4.0.0
-          path: .ci/cqrs
-      - name: Checkout released transport v5 source
-        uses: actions/checkout@v7
-        with:
-          repository: componenta/cqrs-transport
-          ref: v5.0.0
-          path: .ci/cqrs-transport
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
@@ -91,19 +64,21 @@ jobs:
       - name: Configure Composer authentication
         run: composer config --global github-oauth.github.com "${{ github.token }}"
       - run: composer validate --strict
-      - name: Select current CQRS/transport and minimum database version
-        shell: bash
-        run: |
-          composer config --json repositories.componenta-cqrs '{"type":"path","url":".ci/cqrs","options":{"versions":{"componenta/cqrs":"4.0.0"}}}'
-          composer config --json repositories.componenta-cqrs-transport '{"type":"path","url":".ci/cqrs-transport","options":{"versions":{"componenta/cqrs-transport":"5.0.0"}}}'
-          composer require --no-update cycle/database:2.21.0
-      - name: Install dependencies
-        run: composer update --with-all-dependencies --no-interaction --prefer-dist --no-progress
+      - name: Install the minimum supported database and transport releases
+        run: >-
+          composer update --with 'componenta/cqrs-transport:5.0.0'
+          --with 'cycle/database:2.21.0'
+          --with-all-dependencies --no-interaction --prefer-dist --no-progress
+      - run: composer show componenta/cqrs-transport
       - run: composer test
       - run: composer analyse
 
   verify-mysql:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        transport: ['5.0.0', '5.1.0']
     services:
       mysql:
         image: mysql:8.4
@@ -123,18 +98,6 @@ jobs:
       CQRS_TRANSPORT_TEST_MYSQL_PASSWORD: root
     steps:
       - uses: actions/checkout@v7
-      - name: Checkout released CQRS v4 source
-        uses: actions/checkout@v7
-        with:
-          repository: componenta/cqrs
-          ref: v4.0.0
-          path: .ci/cqrs
-      - name: Checkout released transport v5 source
-        uses: actions/checkout@v7
-        with:
-          repository: componenta/cqrs-transport
-          ref: v5.0.0
-          path: .ci/cqrs-transport
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.4'
@@ -144,13 +107,11 @@ jobs:
       - name: Configure Composer authentication
         run: composer config --global github-oauth.github.com "${{ github.token }}"
       - run: composer validate --strict
-      - name: Select current CQRS and transport sources
-        shell: bash
-        run: |
-          composer config --json repositories.componenta-cqrs '{"type":"path","url":".ci/cqrs","options":{"versions":{"componenta/cqrs":"4.0.0"}}}'
-          composer config --json repositories.componenta-cqrs-transport '{"type":"path","url":".ci/cqrs-transport","options":{"versions":{"componenta/cqrs-transport":"5.0.0"}}}'
-      - name: Install dependencies
-        run: composer update --with-all-dependencies --no-interaction --prefer-dist --no-progress
+      - name: Install released dependencies
+        run: >-
+          composer update --with "componenta/cqrs-transport:${{ matrix.transport }}"
+          --with-all-dependencies --no-interaction --prefer-dist --no-progress
+      - run: composer show componenta/cqrs-transport
       - name: Verify MySQL reference schema and byte-exact receipts
         run: vendor/bin/pest tests/DatabaseTransportMySqlTest.php
 
