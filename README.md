@@ -1,10 +1,10 @@
 # Componenta CQRS Transport Cycle
 
-Cycle Database transport implementation for `componenta/cqrs-transport` v5. `main` is the adapter v2 line.
+**Retired.** Use `componenta/queue-cycle` for durable storage and `componenta/cqrs-queue` for command handling.
 
-```bash
-composer require componenta/cqrs-transport-cycle
-```
+Use a separate queue for the new message format. Drain pending work with its existing worker before switching producers. Preserve failed messages and their identifiers for explicit review.
+
+## Historical reference
 
 The package provides `Componenta\CQRS\Command\Transport\DatabaseTransport`. The application is responsible for creating the transport tables described on that class and registering the instance in `TransportRegistryInterface`.
 
